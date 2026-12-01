@@ -1768,8 +1768,9 @@ List SLdatasidDLNM(SEXP ptr, SEXP ptr_cf, bool verbose = false, bool aic = false
 struct SLState {
   std::unique_ptr<Model> model;
   Eigen::VectorXd beta, mu, offset_cf, knots_f, delta_loo;
+  Eigen::Vector2d log_total;
   Eigen::MatrixXd H, score, Xrand_cf, Xfix_cf, Zf, score_fold;
-  Eigen::MatrixXd beta_fold_loo;
+  Eigen::MatrixXd beta_fold_loo, log_total_loo;
   Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> mu_lto;
   std::vector<Eigen::MatrixXd> B_inner_cf, H_fold;
   std::vector<int> fold;
@@ -1814,7 +1815,7 @@ struct SLState {
     }
   }
 
-  double mortality_ratio(const Eigen::VectorXd& coef) {
+  double mortality_ratio(const Eigen::VectorXd& coef, double& log_observed, double& log_cf) {
     Model& m = *model;
     Eigen::VectorXd index_long(m.mE);
     index_long << 1.0, coef.segment(m.kE, m.mE - 1);
@@ -1835,8 +1836,10 @@ struct SLState {
         Xfix_cf.row(r).dot(coef.tail(m.kbetaF)) + offset_cf(r);
     }
     double b = baseline.maxCoeff(), c = intervention.maxCoeff();
-    return std::exp(c + std::log((intervention.array() - c).exp().sum()) -
-                    b - std::log((baseline.array() - b).exp().sum()));
+    double log_sum = std::log((baseline.array() - b).exp().sum());
+    log_observed = b + log_sum;
+    log_cf = c + std::log((intervention.array() - c).exp().sum());
+    return std::exp(log_cf - b - log_sum);
   }
 };
 
@@ -1847,6 +1850,8 @@ List SLinit(List data, IntegerVector fold, int nthreads = 1, bool verbose = fals
   int n = state.model->n, p = state.beta.size(), K = state.rows.size();
   state.mu.resize(n);
   state.delta_loo.resize(n);
+  state.log_total_loo.resize(n, 2);
+  state.mortality_ratio(state.beta, state.log_total(0), state.log_total(1));
   if(K) {
     state.beta_fold_loo.resize(p, static_cast<Eigen::Index>(n) * (K - 1));
     state.H_fold.assign(K, Eigen::MatrixXd::Zero(p, p));
@@ -1888,7 +1893,7 @@ List SLinit(List data, IntegerVector fold, int nthreads = 1, bool verbose = fals
         Hi = state.model->prepare_NCV(nei).topLeftCorner(p, p);
       }
       Eigen::VectorXd coef = state.beta - (state.H - Hi).completeOrthogonalDecomposition().solve(state.score.col(i));
-      state.delta_loo(i) = state.mortality_ratio(coef);
+      state.delta_loo(i) = state.mortality_ratio(coef, state.log_total_loo(i, 0), state.log_total_loo(i, 1));
       if(K) {
         int own_fold = state.fold[i] - 1;
         for(int k = 0; k < K; k++) {
@@ -1926,7 +1931,8 @@ List SLinit(List data, IntegerVector fold, int nthreads = 1, bool verbose = fals
   Rcpp::checkUserInterrupt();
   if(verbose) Rcpp::Rcout << "Super Learner preparation " << n << " / " << n << "\n";
   return List::create(Named("ptr") = ptr, Named("mu") = state.mu,
-                      Named("delta") = state.delta);
+                      Named("delta") = state.delta,
+                      Named("log.total") = NumericVector::create(state.log_total(0), state.log_total(1)));
 }
 
 // [[Rcpp::export]]
@@ -1940,7 +1946,8 @@ List SLdelete(SEXP ptr, int i, int nthreads = 1) {
   if(!K) {
     mu.head(i) = state.mu_lto.row(i).head(i).transpose();
     mu.tail(n - i - 1) = state.mu_lto.row(i).tail(n - i - 1).transpose();
-    return List::create(Named("mu") = mu, Named("delta") = state.delta_loo(i));
+    return List::create(Named("mu") = mu, Named("delta") = state.delta_loo(i),
+                        Named("log.total") = NumericVector::create(state.log_total_loo(i, 0), state.log_total_loo(i, 1)));
   }
   int own_fold = state.fold[i] - 1;
   #ifdef _OPENMP
@@ -1964,5 +1971,6 @@ List SLdelete(SEXP ptr, int i, int nthreads = 1) {
     }
   }
   Rcpp::checkUserInterrupt();
-  return List::create(Named("mu") = mu, Named("delta") = state.delta_loo(i));
+  return List::create(Named("mu") = mu, Named("delta") = state.delta_loo(i),
+                      Named("log.total") = NumericVector::create(state.log_total_loo(i, 0), state.log_total_loo(i, 1)));
 }
